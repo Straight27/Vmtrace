@@ -1,0 +1,1 @@
+ld "CMakeFiles/short-loop.dir/short-loop.asm.o" -o short-loop 

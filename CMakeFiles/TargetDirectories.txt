@@ -1,0 +1,4 @@
+/home/straitr/vmtrace/CMakeFiles/vmtrace.dir
+/home/straitr/vmtrace/CMakeFiles/short-loop.dir
+/home/straitr/vmtrace/CMakeFiles/edit_cache.dir
+/home/straitr/vmtrace/CMakeFiles/rebuild_cache.dir
