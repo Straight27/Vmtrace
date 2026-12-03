@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <limits>
 
+// Policy functions return true on a page fault and false on a hit.
 bool access_fifo(std::deque<unsigned long long>& pages,
                  std::size_t frame_count,
                  unsigned long long page_num) {
@@ -27,6 +28,7 @@ bool access_fifo(std::deque<unsigned long long>& pages,
     return true;
 }
 
+// The front is least recently used. Every access moves its page to the back.
 bool access_lru(std::deque<unsigned long long>& pages,
                 std::size_t frame_count,
                 unsigned long long page_num) {
@@ -67,7 +69,8 @@ bool access_clock(std::vector<ClockFrame>& frames,
         frames.push_back({page_num, true});
         return true;
     }
-
+    
+    // Give each referenced frame a second chance by clearing its bit and advancing.
     while (frames[hand].referenced) {
         frames[hand].referenced = false;
         hand = (hand + 1) % frame_count;
@@ -100,13 +103,15 @@ bool access_lfu(std::vector<LfuFrame>& frames,
         return false;
     }
 
+    // Count the access that loaded the page as its first reference.
     const LfuFrame new_frame{page_num, 1, ref_count};
 
     if (frames.size() < frame_count) {
         frames.push_back(new_frame);
         return true;
     }
-
+    
+    // Evict the least frequently used page, breaking ties by oldest last use.
     const auto victim = std::min_element(
         frames.begin(), frames.end(),
         [](const LfuFrame& a, const LfuFrame& b) {
@@ -128,6 +133,7 @@ int main(int argc, char* argv[]) {
     bool quiet = false;
     int command_index = 1;
 
+    // Parse vmtrace options up to the target command. Pass the remaining arguments to execvp.
     while (command_index < argc) {
         const std::string option = argv[command_index];
 
@@ -234,6 +240,8 @@ int main(int argc, char* argv[]) {
             std::cerr << "Expected the exec stop for " << argv[command_index] << '\n';
             return 1;
         }
+
+        // Finish execve before single-stepping so the entry address is recorded only once.
         if (ptrace(static_cast<__ptrace_request>(PTRACE_SYSCALL), ch_pid, nullptr, nullptr) == -1) {
             perror("PTRACE_SYSCALL for execve exit");
             return 1;
@@ -265,7 +273,7 @@ int main(int argc, char* argv[]) {
                 perror("PTRACE_GETREGS");
                 return 1;
             }
-            // std::cout << "0x" << std::hex << regs.rip << std::dec << std::endl;
+            // RIP points to the next instruction. Dividing by the page size drops the page offset.            
             const auto page_num = regs.rip / static_cast<unsigned long long>(page_size);
             
             ++ref_count;
@@ -283,8 +291,11 @@ int main(int argc, char* argv[]) {
             if (faulted) {
                 ++page_faults;
             }
-
+            
+            // Compare consecutive references for display. A page change can still be a hit.
             const bool page_changed = ref_count == 1 || page_num != previous_page;
+
+            // Quiet mode takes precedence and prints only fault events during tracing.
             if (quiet) {
                 if (faulted) {
                     std::cout << "Page Fault #" << page_faults << " at "
