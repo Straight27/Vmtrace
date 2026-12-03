@@ -12,6 +12,114 @@
 #include <iomanip>
 #include <limits>
 
+bool access_fifo(std::deque<unsigned long long>& pages,
+                 std::size_t frame_count,
+                 unsigned long long page_num) {
+    if (std::find(pages.begin(), pages.end(), page_num) != pages.end()) {
+        return false;
+    }
+
+    if (pages.size() == frame_count) {
+        pages.pop_front();
+    }
+
+    pages.push_back(page_num);
+    return true;
+}
+
+bool access_lru(std::deque<unsigned long long>& pages,
+                std::size_t frame_count,
+                unsigned long long page_num) {
+    const auto resident = std::find(pages.begin(), pages.end(), page_num);
+    const bool fault = resident == pages.end();
+
+    if (!fault) {
+        pages.erase(resident);
+    } else if (pages.size() == frame_count) {
+        pages.pop_front();
+    }
+
+    pages.push_back(page_num);
+    return fault;
+}
+
+struct ClockFrame {
+    unsigned long long page;
+    bool referenced;
+};
+
+bool access_clock(std::vector<ClockFrame>& frames,
+                  std::size_t& hand,
+                  std::size_t frame_count,
+                  unsigned long long page_num) {
+    const auto resident = std::find_if(
+        frames.begin(), frames.end(),
+        [page_num](const ClockFrame& frame) {
+            return frame.page == page_num;
+        });
+
+    if (resident != frames.end()) {
+        resident->referenced = true;
+        return false;
+    }
+
+    if (frames.size() < frame_count) {
+        frames.push_back({page_num, true});
+        return true;
+    }
+
+    while (frames[hand].referenced) {
+        frames[hand].referenced = false;
+        hand = (hand + 1) % frame_count;
+    }
+
+    frames[hand] = {page_num, true};
+    hand = (hand + 1) % frame_count;
+    return true;
+}
+
+struct LfuFrame {
+    unsigned long long page;
+    std::size_t frequency;
+    std::size_t last_used;
+};
+
+bool access_lfu(std::vector<LfuFrame>& frames,
+                std::size_t frame_count,
+                unsigned long long page_num,
+                std::size_t ref_count) {
+    const auto resident = std::find_if(
+        frames.begin(), frames.end(),
+        [page_num](const LfuFrame& frame) {
+            return frame.page == page_num;
+        });
+
+    if (resident != frames.end()) {
+        ++resident->frequency;
+        resident->last_used = ref_count;
+        return false;
+    }
+
+    const LfuFrame new_frame{page_num, 1, ref_count};
+
+    if (frames.size() < frame_count) {
+        frames.push_back(new_frame);
+        return true;
+    }
+
+    const auto victim = std::min_element(
+        frames.begin(), frames.end(),
+        [](const LfuFrame& a, const LfuFrame& b) {
+            if (a.frequency != b.frequency) {
+                return a.frequency < b.frequency;
+            }
+            return a.last_used < b.last_used;
+        });
+
+    *victim = new_frame;
+    return true;
+}
+
 int main(int argc, char* argv[]) {
 
     std::string policy = "fifo";
@@ -94,9 +202,6 @@ int main(int argc, char* argv[]) {
         // Tell parent to trace this process
         ptrace(static_cast<__ptrace_request>(PTRACE_TRACEME), getpid(), nullptr, nullptr);
         raise(SIGSTOP); // stop myself so the parent can start tracing
-        //char program[] = "./short-loop";
-        //char* args[] = {program, nullptr};
-       // execvp(args[0], args);
         execvp(argv[command_index], argv + command_index);
         perror("execvp");
         _exit(127);
@@ -126,7 +231,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || (status >> 16) != PTRACE_EVENT_EXEC) {
-            std::cerr << "Expected the exec stop for short-loop\n";
+            std::cerr << "Expected the exec stop for " << argv[command_index] << '\n';
             return 1;
         }
         if (ptrace(static_cast<__ptrace_request>(PTRACE_SYSCALL), ch_pid, nullptr, nullptr) == -1) {
@@ -145,38 +250,16 @@ int main(int argc, char* argv[]) {
         }
 
         std::deque<unsigned long long> fifo_pages;
-        std::size_t page_hits = 0;
-        std::size_t page_faults = 0;
-
         std::deque<unsigned long long> lru_pages;
-        std::size_t lru_hits = 0;
-        std::size_t lru_faults = 0;
-
-        struct ClockFrame {
-            unsigned long long page;
-            bool referenced;
-        };
-
         std::vector<ClockFrame> clock_frames;
         std::size_t clock_hand = 0;
-        std::size_t clock_hits = 0;
-        std::size_t clock_faults = 0;
-
-        struct LfuFrame {
-            unsigned long long page;
-            std::size_t frequency;
-            std::size_t last_used;
-        };
-
         std::vector<LfuFrame> lfu_frames;
-        std::size_t lfu_hits = 0;
-        std::size_t lfu_faults = 0;
-        std::size_t lfu_reference = 0;
 
+        std::size_t page_faults = 0;
         std::size_t ref_count = 0;
-        unsigned long long previous_page = 0;
+        unsigned long long previous_page = 0;       
 
-        while (true) {
+    while (true) {
             user_regs_struct regs{};
             if (ptrace(static_cast<__ptrace_request>(PTRACE_GETREGS), ch_pid, nullptr, &regs) == -1) {
                 perror("PTRACE_GETREGS");
@@ -186,101 +269,22 @@ int main(int argc, char* argv[]) {
             const auto page_num = regs.rip / static_cast<unsigned long long>(page_size);
             
             ++ref_count;
-            const std::size_t faults_before = page_faults;
-
-            if (policy == "fifo") { 
-                const auto resident = std::find(fifo_pages.begin(), fifo_pages.end(), page_num);
-
-                if (resident != fifo_pages.end()) {
-                    ++page_hits;
-                } else {
-                    ++page_faults;
-
-                    if (fifo_pages.size() == frame_count) {
-                        fifo_pages.pop_front();
-                    }
-
-                    fifo_pages.push_back(page_num);
-                }
-
+            bool faulted;
+            if (policy == "fifo") {
+                faulted = access_fifo(fifo_pages, frame_count, page_num);
             } else if (policy == "lru") {
-                const auto lru_resident = std::find(lru_pages.begin(), lru_pages.end(), page_num);
-
-                if (lru_resident != lru_pages.end()) {
-                    ++lru_hits;
-                    lru_pages.erase(lru_resident);
-                } else {
-                    ++page_faults;
-                    if (lru_pages.size() == frame_count) {
-                        lru_pages.pop_front();
-                    }
-                }
-
-                lru_pages.push_back(page_num);
-
+                faulted = access_lru(lru_pages, frame_count, page_num);
             } else if (policy == "clock") {
-                 const auto clock_resident = std::find_if(clock_frames.begin(), clock_frames.end(), [page_num](const ClockFrame& frame) {
-                    return frame.page == page_num;
-                });
+                faulted = access_clock(clock_frames, clock_hand, frame_count, page_num);
+            } else {
+                faulted = access_lfu(lfu_frames, frame_count, page_num, ref_count);
+            }
 
-                if (clock_resident != clock_frames.end()) {
-                    ++clock_hits;
-                    clock_resident->referenced = true;
-                } else {
-                    ++page_faults;
-
-                    if (clock_frames.size() < frame_count) {
-                        clock_frames.push_back({page_num, true});
-                    } else {
-                        while (clock_frames[clock_hand].referenced) {
-                            clock_frames[clock_hand].referenced = false;
-                            clock_hand = (clock_hand + 1) % frame_count;
-                        }
-
-                        clock_frames[clock_hand] = {page_num, true};
-                        clock_hand = (clock_hand + 1) % frame_count;
-                    }
-                }
-
-
-                } else {
-                     ++lfu_reference;
-
-                    const auto lfu_resident = std::find_if(
-                        lfu_frames.begin(), lfu_frames.end(),
-                        [page_num](const LfuFrame& frame) {
-                            return frame.page == page_num;
-                        });
-
-                    if (lfu_resident != lfu_frames.end()) {
-                        ++lfu_hits;
-                        ++lfu_resident->frequency;
-                        lfu_resident->last_used = lfu_reference;
-                    } else {
-                        ++page_faults;
-                        const LfuFrame new_frame{page_num, 1, lfu_reference};
-
-                        if (lfu_frames.size() < frame_count) {
-                            lfu_frames.push_back(new_frame);
-                        } else {
-                            const auto victim = std::min_element(
-                                lfu_frames.begin(), lfu_frames.end(),
-                                [](const LfuFrame& a, const LfuFrame& b) {
-                                    if (a.frequency != b.frequency) {
-                                        return a.frequency < b.frequency;
-                                    }
-                                    return a.last_used < b.last_used;
-                                });
-
-                            *victim = new_frame;
-                        }
-                    }
-
-                        }
+            if (faulted) {
+                ++page_faults;
+            }
 
             const bool page_changed = ref_count == 1 || page_num != previous_page;
-            const bool faulted = page_faults != faults_before;
-
             if (quiet) {
                 if (faulted) {
                     std::cout << "Page Fault #" << page_faults << " at "
